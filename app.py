@@ -4,19 +4,18 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import pypdf
 import chromadb
-from google import genai
-from google.genai import types
+from groq import Groq
 from dotenv import load_dotenv
 
-# 1. Load environment variables
+# 1. Load environment variables from .env
 load_dotenv()
 
-if not os.getenv("GEMINI_API_KEY"):
-    raise ValueError("CRITICAL ERROR: GEMINI_API_KEY is not set in your .env file!")
+if not os.getenv("GROQ_API_KEY"):
+    raise ValueError("CRITICAL ERROR: GROQ_API_KEY is not set in your .env file!")
 
-app = FastAPI(title="RAG Document Codex Engine — Gemini Edition")
+app = FastAPI(title="RAG Document Codex Engine — Groq Edition")
 
-# Explicit CORS handling to prevent pipeline routing blocks
+# Allow frontend cross-origin requests
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -25,8 +24,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize the Gemini Client
-client = genai.Client()
+# 2. Initialize the Groq Client
+client = Groq()
+
+# Using Llama 3.3 70B for strong logical synthesis and reasoning capabilities
+MODEL_NAME = "llama-3.3-70b-versatile"
 
 # Initialize Local Vector DB (Chroma)
 chroma_client = chromadb.PersistentClient(path="./chroma_db")
@@ -59,7 +61,7 @@ async def upload_document(file: UploadFile = File(...)):
 
         chunks = chunk_text(full_text)
         
-        # Clear collection context reset
+        # Clear vector collection for fresh injection
         global collection
         try:
             chroma_client.delete_collection("document_chunks")
@@ -87,6 +89,7 @@ class QueryRequest(BaseModel):
 @app.post("/query")
 async def query_document(request: QueryRequest):
     try:
+        # Query local vector blocks matching question space strings
         results = collection.query(
             query_texts=[request.question],
             n_results=4
@@ -96,26 +99,24 @@ async def query_document(request: QueryRequest):
         context = "\n---\n".join(retrieved_chunks)
         
         system_instruction = "You are a precise academic assistant. Answer the question using ONLY the provided context blocks. If the answer cannot be found in the context, say 'I cannot find that information in the uploaded document.'"
-        prompt = f"Context:\n{context}\n\nQuestion: {request.question}"
         
-        # FIXED: Explicit configuration targeting for newest google-genai structural format
-        response = client.models.generate_content(
-            model='gemini-3.5-flash',
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                temperature=0.2,
-            )
+        # 3. Request completion using Groq SDK pipeline structure
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {"role": "system", "content": system_instruction},
+                {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {request.question}"}
+            ],
+            model=MODEL_NAME,
+            temperature=0.2,
         )
         
         return {
-            "answer": response.text if response.text else "No content returned from Gemini.",
+            "answer": chat_completion.choices[0].message.content,
             "sources": retrieved_chunks
         }
         
     except Exception as e:
-        # Pushes error logs directly onto the uvicorn terminal console for debugging
-        print(f"Backend Exception details: {str(e)}")
+        print(f"Groq Backend Query Exception: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 class CheatSheetRequest(BaseModel):
@@ -128,8 +129,9 @@ async def generate_cheatsheet(request: CheatSheetRequest):
         chunks = all_docs['documents']
         
         if not chunks:
-            raise ValueError("No vector chunks found in collection storage.")
+            raise ValueError("No vector chunks found in database storage.")
 
+        # Sample document layout density mapping spread
         step = max(1, len(chunks) // 15)
         summary_context = "\n".join(chunks[::step])
         
@@ -149,16 +151,18 @@ async def generate_cheatsheet(request: CheatSheetRequest):
         {summary_context}
         """
         
-        response = client.models.generate_content(
-            model='gemini-3.5-flash',
-            contents=prompt,
-            config=types.GenerateContentConfig(temperature=0.4)
+        chat_completion = client.chat.completions.create(
+            messages=[
+                {"role": "user", "content": prompt}
+            ],
+            model=MODEL_NAME,
+            temperature=0.4,
         )
         
-        return {"cheatsheet": response.text if response.text else "Compilation missing."}
+        return {"cheatsheet": chat_completion.choices[0].message.content}
         
     except Exception as e:
-        print(f"Backend CheatSheet Exception: {str(e)}")
+        print(f"Groq CheatSheet Exception: {str(e)}")
         raise HTTPException(status_code=500, detail=str(e))
 
 if __name__ == "__main__":
