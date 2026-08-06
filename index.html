@@ -91,7 +91,7 @@
             color: var(--accent-blue);
         }
         
-        input[type="file"], select, input[type="text"] { 
+        input[type="file"], select, input[type="text"], textarea { 
             width: 100%; 
             padding: 12px; 
             margin-top: 8px; 
@@ -101,9 +101,15 @@
             color: white; 
             box-sizing: border-box; 
             font-size: 14px;
+            font-family: inherit;
         }
 
-        input[type="text"]:focus, select:focus {
+        textarea {
+            resize: vertical;
+            min-height: 70px;
+        }
+
+        input[type="text"]:focus, select:focus, textarea:focus {
             outline: none;
             border-color: var(--accent-blue);
         }
@@ -140,6 +146,34 @@
         .btn-secondary:hover {
             background: #374151;
         }
+
+        .file-list {
+            list-style: none;
+            margin: 10px 0 0;
+            padding: 0;
+            font-size: 12.5px;
+            color: var(--text-muted);
+        }
+
+        .file-list li {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 6px 8px;
+            background: var(--surface-card);
+            border-radius: 6px;
+            margin-bottom: 6px;
+        }
+
+        .file-list li.done { color: var(--success-green); }
+        .file-list li.error { color: #ef4444; }
+        .file-list .remove-btn {
+            cursor: pointer;
+            color: var(--text-muted);
+            font-weight: bold;
+            padding: 0 4px;
+        }
+        .file-list .remove-btn:hover { color: #ef4444; }
         
         .chat-box { 
             height: 350px; 
@@ -261,10 +295,10 @@
     <aside>
         <div class="card">
             <h3>1. Document Injection</h3>
-            <p style="font-size: 13px; color: var(--text-muted); margin: 0 0 8px 0;">Upload document structure for vector chunking parsing.</p>
-            <input type="file" id="pdfFile" accept="application/pdf">
-            <button class="btn-orange" onclick="uploadPDF()">Process & Parse Matrix</button>
-            <div id="uploadStatus" style="margin-top:12px; font-size:13px; color: var(--success-green); font-weight: 500;"></div>
+            <p style="font-size: 13px; color: var(--text-muted); margin: 0 0 8px 0;">Upload one or more documents for vector chunking parsing.</p>
+            <input type="file" id="pdfFile" accept="application/pdf" multiple>
+            <button class="btn-orange" onclick="uploadPDFs()">Process & Parse Matrix</button>
+            <ul class="file-list" id="fileList"></ul>
         </div>
 
         <div class="card">
@@ -275,6 +309,10 @@
                 <option value="1">1 Page Compression Sheet</option>
                 <option value="2">2 Page Compression Sheet</option>
             </select>
+
+            <label style="font-size: 13px; color: var(--text-muted); display:block; margin-top:14px;">What should the cheat sheet focus on?</label>
+            <textarea id="sheetFocus" placeholder="e.g. Only cover formulas and definitions from chapters 3-5, skip the historical background. Prioritize exam-style facts over prose."></textarea>
+
             <button class="btn-orange" onclick="generateCheatSheet()" style="background: #059669;">Compile Study Guide</button>
             <button class="btn-secondary" onclick="window.print()">Print / Export PDF</button>
         </div>
@@ -284,7 +322,7 @@
         <div class="card">
             <h3>2. Groq RAG Context Matrix Search</h3>
             <div class="chat-box" id="chatBox">
-                <div class="msg system">System: Inject a document asset target above to initialize semantic search layers.</div>
+                <div class="msg system">System: Inject document assets above to initialize semantic search layers.</div>
             </div>
             <div style="display:flex; gap:12px;">
                 <input type="text" id="userQuestion" placeholder="Query details locked inside the document vector structures..." style="margin:0;">
@@ -302,21 +340,44 @@
 <script>
     const BACKEND_URL = "http://127.0.0.1:8000";
 
-    async function uploadPDF() {
+    // Track uploaded files so we can show a running list and reuse names later if needed
+    let uploadedFiles = [];
+
+    async function uploadPDFs() {
         const fileInput = document.getElementById('pdfFile');
-        const statusDiv = document.getElementById('uploadStatus');
-        if (!fileInput.files[0]) return alert("Select a PDF file first.");
+        const listEl = document.getElementById('fileList');
+        const files = Array.from(fileInput.files);
 
-        statusDiv.innerHTML = "Parsing document structure into overlapping vector blocks...";
-        const formData = new FormData();
-        formData.append("file", fileInput.files[0]);
+        if (!files.length) return alert("Select at least one PDF file first.");
 
-        try {
-            const res = await fetch(`${BACKEND_URL}/upload`, { method: "POST", body: formData });
-            const data = await res.json();
-            statusDiv.innerHTML = `➔ Success: Database indexed ${data.chunks_processed} distinct target blocks.`;
-        } catch (e) {
-            statusDiv.innerHTML = "<span style='color:#ef4444;'>➔ Data alignment pipeline failure.</span>";
+        // Render a pending row per file immediately
+        listEl.innerHTML = "";
+        files.forEach((f, i) => {
+            const li = document.createElement('li');
+            li.id = `file-row-${i}`;
+            li.innerHTML = `<span>${f.name}</span><span class="status">Parsing…</span>`;
+            listEl.appendChild(li);
+        });
+
+        // Upload sequentially so status updates are readable; switch to Promise.all if you want parallel uploads
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
+            const row = document.getElementById(`file-row-${i}`);
+            const formData = new FormData();
+            formData.append("file", file);
+
+            try {
+                const res = await fetch(`${BACKEND_URL}/upload`, { method: "POST", body: formData });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || "upload failed");
+
+                row.classList.add('done');
+                row.querySelector('.status').textContent = `✔ ${data.chunks_processed} blocks indexed`;
+                uploadedFiles.push(file.name);
+            } catch (e) {
+                row.classList.add('error');
+                row.querySelector('.status').textContent = "✘ failed";
+            }
         }
     }
 
@@ -352,6 +413,7 @@
 
     async function generateCheatSheet() {
         const pages = document.getElementById('sheetPages').value;
+        const focus = document.getElementById('sheetFocus').value.trim();
         const container = document.getElementById('sheetContainer');
         const content = document.getElementById('sheetContent');
         
@@ -362,9 +424,18 @@
             const res = await fetch(`${BACKEND_URL}/cheatsheet`, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ pages: parseInt(pages) })
+                body: JSON.stringify({
+                    pages: parseInt(pages),
+                    focus: focus || null,          // free-text instructions on what to prioritize
+                    sources: uploadedFiles          // let the backend know which docs are in scope
+                })
             });
             const data = await res.json();
+
+            if (!res.ok) {
+                content.innerHTML = `<h2 style='color:#ef4444;'>Backend error (${res.status}):</h2><p>${data.detail || 'Unknown error.'}</p>`;
+                return;
+            }
             
             // Clean markdown utility parser wrapper loop
             let html = data.cheatsheet
@@ -375,7 +446,7 @@
                 
             content.innerHTML = html;
         } catch (e) {
-            content.innerHTML = "<h2 style='color:#ef4444;'>Error generating dynamic context layouts.</h2>";
+            content.innerHTML = `<h2 style='color:#ef4444;'>Error generating dynamic context layouts.</h2><p>${e.message}</p>`;
         }
     }
 </script>

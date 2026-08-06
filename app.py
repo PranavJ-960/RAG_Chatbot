@@ -1,170 +1,245 @@
+"""
+GroqLPU RAG backend.
+
+Endpoints:
+  POST /upload      -> multipart file upload (PDF). Parses, chunks, indexes it.
+  POST /query        -> { "question": str } -> retrieves relevant chunks across
+                         ALL uploaded docs, asks Groq, returns an answer.
+  POST /cheatsheet    -> { "pages": int, "focus": str|null, "sources": [str]|null }
+                         Builds a condensed study sheet, optionally scoped to
+                         specific uploaded filenames and steered by free-text
+                         "focus" instructions.
+
+Run:
+  pip install fastapi uvicorn python-multipart pypdf scikit-learn groq python-dotenv
+  Create a .env file in this directory containing: GROQ_API_KEY=your_key_here
+  uvicorn backend:app --reload --port 8000
+"""
+
 import os
-from fastapi import FastAPI, UploadFile, File, HTTPException
+import uuid
+from typing import List, Optional
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-import pypdf
-import chromadb
-from groq import Groq
-from dotenv import load_dotenv
+from pypdf import PdfReader
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
-# 1. Load environment variables from .env
-load_dotenv()
+try:
+    from groq import Groq
+except ImportError:  # pragma: no cover
+    Groq = None
 
-if not os.getenv("GROQ_API_KEY"):
-    raise ValueError("CRITICAL ERROR: GROQ_API_KEY is not set in your .env file!")
+load_dotenv()  # reads .env in the current working directory into os.environ
 
-app = FastAPI(title="RAG Document Codex Engine — Groq Edition")
+# ---------------------------------------------------------------------------
+# App + client setup
+# ---------------------------------------------------------------------------
 
-# Allow frontend cross-origin requests
+app = FastAPI(title="GroqLPU RAG Backend")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=["*"],  # tighten this to your actual frontend origin in production
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# 2. Initialize the Groq Client
-client = Groq()
-
-# Using Llama 3.3 70B for strong logical synthesis and reasoning capabilities
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
+groq_client = Groq(api_key=GROQ_API_KEY) if (Groq and GROQ_API_KEY) else None
 MODEL_NAME = "llama-3.3-70b-versatile"
 
-# Initialize Local Vector DB (Chroma)
-chroma_client = chromadb.PersistentClient(path="./chroma_db")
-collection = chroma_client.get_or_create_collection(name="document_chunks")
+CHUNK_WORDS = 250
+CHUNK_OVERLAP_WORDS = 40
+TOP_K = 6
 
-def chunk_text(text: str, chunk_size: int = 1000, chunk_overlap: int = 200):
+# ---------------------------------------------------------------------------
+# In-memory store
+# Each chunk: { "id": str, "source": filename, "chunk_index": int, "text": str }
+# A fresh TF-IDF index is rebuilt after every upload. Swap this for a real
+# vector DB (pgvector, Chroma, Pinecone, etc.) if you need persistence or scale.
+# ---------------------------------------------------------------------------
+
+CHUNKS: List[dict] = []
+_vectorizer: Optional[TfidfVectorizer] = None
+_doc_matrix = None
+
+
+def _rebuild_index():
+    global _vectorizer, _doc_matrix
+    if not CHUNKS:
+        _vectorizer, _doc_matrix = None, None
+        return
+    _vectorizer = TfidfVectorizer(stop_words="english")
+    _doc_matrix = _vectorizer.fit_transform([c["text"] for c in CHUNKS])
+
+
+def _chunk_text(text: str, source: str) -> List[dict]:
+    words = text.split()
     chunks = []
     start = 0
-    while start < len(text):
-        end = start + chunk_size
-        chunks.append(text[start:end])
-        start += chunk_size - chunk_overlap
+    idx = 0
+    while start < len(words):
+        end = start + CHUNK_WORDS
+        chunk_words = words[start:end]
+        if not chunk_words:
+            break
+        chunks.append({
+            "id": str(uuid.uuid4()),
+            "source": source,
+            "chunk_index": idx,
+            "text": " ".join(chunk_words),
+        })
+        idx += 1
+        start = end - CHUNK_OVERLAP_WORDS  # overlap for context continuity
     return chunks
 
-@app.post("/upload")
-async def upload_document(file: UploadFile = File(...)):
-    if not file.filename.endswith('.pdf'):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
-    
-    try:
-        pdf_reader = pypdf.PdfReader(file.file)
-        full_text = ""
-        for page in pdf_reader.pages:
-            text = page.extract_text()
-            if text:
-                full_text += text + "\n"
-        
-        if not full_text.strip():
-            raise HTTPException(status_code=400, detail="PDF is empty or unscannable.")
 
-        chunks = chunk_text(full_text)
-        
-        # Clear vector collection for fresh injection
-        global collection
-        try:
-            chroma_client.delete_collection("document_chunks")
-        except:
-            pass
-        collection = chroma_client.get_or_create_collection(name="document_chunks")
-        
-        ids = [f"chunk_{i}" for i in range(len(chunks))]
-        metadatas = [{"source": file.filename} for _ in chunks]
-        
-        collection.add(
-            ids=ids,
-            documents=chunks,
-            metadatas=metadatas
+def _retrieve(query: str, k: int, sources: Optional[List[str]] = None) -> List[dict]:
+    """Return top-k chunks by TF-IDF cosine similarity, optionally scoped to
+    a subset of source filenames."""
+    pool = CHUNKS if not sources else [c for c in CHUNKS if c["source"] in sources]
+    if not pool:
+        return []
+
+    # Score against the full index, then filter to the pool, to reuse one vectorizer.
+    if _vectorizer is None:
+        return pool[:k]
+
+    q_vec = _vectorizer.transform([query])
+    sims = cosine_similarity(q_vec, _doc_matrix)[0]
+    scored = list(zip(CHUNKS, sims))
+    scored = [(c, s) for c, s in scored if (not sources or c["source"] in sources)]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return [c for c, _ in scored[:k]]
+
+
+def _call_groq(system_prompt: str, user_prompt: str) -> str:
+    if groq_client is None:
+        raise HTTPException(
+            status_code=500,
+            detail="Groq client not configured. Set GROQ_API_KEY.",
         )
-        
-        return {"status": "success", "chunks_processed": len(chunks), "filename": file.filename}
-        
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    try:
+        resp = groq_client.chat.completions.create(
+            model=MODEL_NAME,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+        )
+        return resp.choices[0].message.content
+    except Exception as e:  # pragma: no cover
+        print(f"[Groq error] {type(e).__name__}: {e}")  # shows up in the uvicorn terminal
+        raise HTTPException(status_code=502, detail=f"Groq inference failed: {e}")
+
+
+# ---------------------------------------------------------------------------
+# Schemas
+# ---------------------------------------------------------------------------
 
 class QueryRequest(BaseModel):
     question: str
 
-@app.post("/query")
-async def query_document(request: QueryRequest):
-    try:
-        # Query local vector blocks matching question space strings
-        results = collection.query(
-            query_texts=[request.question],
-            n_results=4
-        )
-        
-        retrieved_chunks = results['documents'][0]
-        context = "\n---\n".join(retrieved_chunks)
-        
-        system_instruction = "You are a precise academic assistant. Answer the question using ONLY the provided context blocks. If the answer cannot be found in the context, say 'I cannot find that information in the uploaded document.'"
-        
-        # 3. Request completion using Groq SDK pipeline structure
-        chat_completion = client.chat.completions.create(
-            messages=[
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": f"Context:\n{context}\n\nQuestion: {request.question}"}
-            ],
-            model=MODEL_NAME,
-            temperature=0.2,
-        )
-        
-        return {
-            "answer": chat_completion.choices[0].message.content,
-            "sources": retrieved_chunks
-        }
-        
-    except Exception as e:
-        print(f"Groq Backend Query Exception: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
 
-class CheatSheetRequest(BaseModel):
-    pages: int
+class CheatsheetRequest(BaseModel):
+    pages: int = 1
+    focus: Optional[str] = None
+    sources: Optional[List[str]] = None  # filenames to scope to; None/[] = all docs
+
+
+# ---------------------------------------------------------------------------
+# Endpoints
+# ---------------------------------------------------------------------------
+
+@app.post("/upload")
+async def upload(file: UploadFile = File(...)):
+    if file.content_type != "application/pdf" and not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+
+    try:
+        reader = PdfReader(file.file)
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not parse PDF: {e}")
+
+    if not full_text.strip():
+        raise HTTPException(status_code=400, detail="No extractable text found in PDF.")
+
+    new_chunks = _chunk_text(full_text, source=file.filename)
+    CHUNKS.extend(new_chunks)
+    _rebuild_index()
+
+    return {"filename": file.filename, "chunks_processed": len(new_chunks)}
+
+
+@app.post("/query")
+async def query(req: QueryRequest):
+    if not CHUNKS:
+        raise HTTPException(status_code=400, detail="No documents indexed yet. Upload a PDF first.")
+
+    relevant = _retrieve(req.question, k=TOP_K)
+    context = "\n\n---\n\n".join(
+        f"[Source: {c['source']} | chunk {c['chunk_index']}]\n{c['text']}" for c in relevant
+    )
+
+    system_prompt = (
+        "You are a precise research assistant. Answer strictly using the "
+        "provided context. If the answer isn't in the context, say so plainly. "
+        "Cite the source filename when relevant."
+    )
+    user_prompt = f"Context:\n{context}\n\nQuestion: {req.question}"
+
+    answer = _call_groq(system_prompt, user_prompt)
+    return {"answer": answer, "sources_used": sorted({c["source"] for c in relevant})}
+
 
 @app.post("/cheatsheet")
-async def generate_cheatsheet(request: CheatSheetRequest):
-    try:
-        all_docs = collection.get()
-        chunks = all_docs['documents']
-        
-        if not chunks:
-            raise ValueError("No vector chunks found in database storage.")
+async def cheatsheet(req: CheatsheetRequest):
+    if not CHUNKS:
+        raise HTTPException(status_code=400, detail="No documents indexed yet. Upload a PDF first.")
 
-        # Sample document layout density mapping spread
-        step = max(1, len(chunks) // 15)
-        summary_context = "\n".join(chunks[::step])
-        
-        page_constraint = "EXACTLY 1 page" if request.pages == 1 else "EXACTLY 2 pages"
-        
-        prompt = f"""You are creating a highly condensed, ultra-dense, print-ready cheat sheet from the provided document context.
-        It MUST be tailored to fit perfectly within {page_constraint} when rendered in a standard 2-column study layout.
-        
-        Requirements:
-        - Output Markdown format ONLY. No conversational text or preamble.
-        - Start with `# [Title of Document]`
-        - Followed by `*Course/Document Summary Study Guide*`
-        - Use `## Section Headings` matching core logical divisions.
-        - Use concise bullet points with key terms **bolded**.
-        
-        Context Data:
-        {summary_context}
-        """
-        
-        chat_completion = client.chat.completions.create(
-            messages=[
-                {"role": "user", "content": prompt}
-            ],
-            model=MODEL_NAME,
-            temperature=0.4,
-        )
-        
-        return {"cheatsheet": chat_completion.choices[0].message.content}
-        
-    except Exception as e:
-        print(f"Groq CheatSheet Exception: {str(e)}")
-        raise HTTPException(status_code=500, detail=str(e))
+    sources = req.sources or None
+    pool = [c for c in CHUNKS if not sources or c["source"] in sources]
+    if not pool:
+        raise HTTPException(status_code=400, detail="None of the requested sources are indexed.")
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    # If the user gave focus instructions, use them as the retrieval query too,
+    # so we pull the chunks most relevant to what they actually want emphasized.
+    if req.focus:
+        pool = _retrieve(req.focus, k=min(len(pool), 40), sources=sources) or pool
+
+    context = "\n\n---\n\n".join(
+        f"[Source: {c['source']} | chunk {c['chunk_index']}]\n{c['text']}" for c in pool
+    )
+
+    focus_clause = (
+        f"The user wants the sheet focused specifically on: {req.focus}\n"
+        "Prioritize this over generic full-document coverage — omit material "
+        "that doesn't serve this focus, even if it appears in the source."
+        if req.focus else
+        "No specific focus was given — cover the most important, exam-relevant "
+        "material across the whole document."
+    )
+
+    system_prompt = (
+        "You are an expert study-guide writer. Produce a dense, well-organized "
+        "cheat sheet in Markdown using '#' for the title, '##' for section "
+        "headers, '**bold**' for key terms, and '-' bullet lists for facts. "
+        f"The output must fit comfortably on {req.pages} page(s) when printed "
+        "in a 2-column layout — be concise, use fragments over full sentences "
+        "where possible, and cut anything non-essential."
+    )
+    user_prompt = f"{focus_clause}\n\nSource material:\n{context}"
+
+    sheet_md = _call_groq(system_prompt, user_prompt)
+    return {"cheatsheet": sheet_md, "sources_used": sorted({c["source"] for c in pool})}
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "documents_indexed": len({c["source"] for c in CHUNKS}), "chunks": len(CHUNKS)}
